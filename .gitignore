@@ -35,8 +35,9 @@ build/
 # Ignore Firebase private key
 firebase-admin.json
 
-# Local Firebase phone sign-in test page
+# Local Firebase sign-in test pages
 /src/main/resources/static/phone.html
+/src/main/resources/static/index.html
 
 /docs
 /backup.sql
