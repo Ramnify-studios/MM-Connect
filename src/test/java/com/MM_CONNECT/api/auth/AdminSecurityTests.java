@@ -5,6 +5,8 @@ import com.MM_CONNECT.api.admin.AdminVerificationService;
 import com.MM_CONNECT.api.admin.StaffAccessService;
 import com.MM_CONNECT.api.admin.auth.*;
 import com.MM_CONNECT.api.auth.dto.TokenResponse;
+import com.MM_CONNECT.api.auth.otp.EmailOtpController;
+import com.MM_CONNECT.api.auth.otp.EmailOtpService;
 import com.MM_CONNECT.api.common.GlobalExceptionHandler;
 import com.MM_CONNECT.api.config.SecurityRuleConfig;
 import com.MM_CONNECT.api.config.version.AppVersionController;
@@ -13,6 +15,10 @@ import com.MM_CONNECT.api.config.version.AppVersionPolicy.Platform;
 import com.MM_CONNECT.api.config.version.AppVersionPolicyRepository;
 import com.MM_CONNECT.api.config.version.AppVersionService;
 import com.MM_CONNECT.api.media.ProfilePhoto.ModerationDecision;
+import com.MM_CONNECT.api.profile.visibility.ProfileVisibilityController;
+import com.MM_CONNECT.api.profile.visibility.ProfileVisibilityService;
+import com.MM_CONNECT.api.push.PushDeviceController;
+import com.MM_CONNECT.api.push.PushDeviceService;
 import com.MM_CONNECT.api.verification.VerificationDtos.PhotoDecisionResult;
 import jakarta.servlet.Filter;
 import org.junit.jupiter.api.AfterEach;
@@ -32,10 +38,14 @@ import org.springframework.web.servlet.config.annotation.EnableWebMvc;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.List;
+import java.util.Map;
 import java.time.Instant;
 import static org.mockito.Mockito.*;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 import static org.springframework.test.web.servlet.setup.MockMvcBuilders.webAppContextSetup;
 
@@ -56,14 +66,18 @@ class AdminSecurityTests {
     @EnableWebMvc
     @Import({SecurityRuleConfig.class, StaffSecurityConfig.class, GlobalExceptionHandler.class,
             StaffBootstrapRunner.class, AppVersionController.class, AppVersionService.class,
-            AccountDeletionController.class})
+            AccountDeletionController.class, EmailOtpController.class, ProfileVisibilityController.class,
+            PushDeviceController.class})
     static class TestConfig {
         @Bean UserRepository users() { return mock(UserRepository.class); }
         @Bean StaffAccountRepository staffAccounts() { return mock(StaffAccountRepository.class); }
         @Bean AppVersionPolicyRepository appVersionPolicies() { return mock(AppVersionPolicyRepository.class); }
+        @Bean ProfileVisibilityService profileVisibility() { return mock(ProfileVisibilityService.class); }
+        @Bean PushDeviceService pushDevices() { return mock(PushDeviceService.class); }
         @Bean StaffAuthService staffAuth() { return mock(StaffAuthService.class); }
         @Bean StaffAuthController staffController(StaffAuthService auth) { return new StaffAuthController(auth); }
         @Bean AppAuthService appAuth() { return mock(AppAuthService.class); }
+        @Bean EmailOtpService emailOtp() { return mock(EmailOtpService.class); }
         @Bean AccountDeletionService accountDeletion() { return mock(AccountDeletionService.class); }
         @Bean AuthController authController(AppAuthService auth) { return new AuthController(auth); }
         @Bean MemberProbe probe() { return new MemberProbe(); }
@@ -95,7 +109,9 @@ class AdminSecurityTests {
         TestPropertySourceUtils.addInlinedPropertiesToEnvironment(context,
                 "security.jwt.secret-key=TEST_ONLY_signing_key_for_isolated_security_tests",
                 "security.jwt.access-token-expiration-minutes=15",
-                "security.jwt.refresh-token-expiration-days=30");
+                "security.jwt.refresh-token-expiration-days=30",
+                "app.push-notifications.enabled=true",
+                "auth.email-otp.enabled=true");
         context.register(TestConfig.class);
         context.refresh();
         jwt = context.getBean(JwtService.class);
@@ -114,6 +130,102 @@ class AdminSecurityTests {
 
     @AfterEach
     void close() { if (context != null) context.close(); }
+
+    @Test
+    void pushDeviceRoutesRequireAMemberSessionAndUseTheAuthenticatedMemberId() throws Exception {
+        var devices = context.getBean(PushDeviceService.class);
+        String route = "/v1/push/devices";
+        String payload = "{\"installationId\":\"test_installation-id\"}";
+        UUID deviceId = UUID.randomUUID();
+        mvc.perform(put(route).contentType("application/json").content(payload))
+                .andExpect(status().isUnauthorized());
+        mvc.perform(delete(route + "/" + deviceId)).andExpect(status().isUnauthorized());
+
+        user.setRole("ROLE_ADMIN");
+        String staff = "Bearer " + jwt.generateAccessToken(user);
+        mvc.perform(put(route).header("Authorization", staff).contentType("application/json").content(payload))
+                .andExpect(status().isForbidden());
+        mvc.perform(delete(route + "/" + deviceId).header("Authorization", staff))
+                .andExpect(status().isForbidden());
+        verifyNoInteractions(devices);
+
+        user.setRole("ROLE_USER");
+        String member = "Bearer " + jwt.generateAccessToken(user);
+        mvc.perform(put(route).header("Authorization", member).contentType("application/json")
+                        .content("{\"installationId\":\"invalid fid\"}"))
+                .andExpect(status().isBadRequest());
+        verifyNoInteractions(devices);
+        when(devices.register(user.getId(), "test_installation-id")).thenReturn(deviceId);
+        mvc.perform(put(route).header("Authorization", member).contentType("application/json").content(payload))
+                .andExpect(status().isOk())
+                .andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(jsonPath("$.deviceId").value(deviceId.toString()));
+        mvc.perform(delete(route + "/" + deviceId).header("Authorization", member)).andExpect(status().isNoContent());
+        verify(devices).unregister(user.getId(), deviceId);
+    }
+
+    @Test
+    void emailOtpEndpointsArePublicAndRequireValidInput() throws Exception {
+        var service = context.getBean(EmailOtpService.class);
+        String address = "member@example.test";
+        UUID id = UUID.randomUUID();
+        when(service.start(address, "198.51.100.12")).thenReturn(new EmailOtpService.Challenge(id, 300, 60));
+        when(service.verify(address, id, "012345")).thenReturn("test-custom-token");
+
+        mvc.perform(post("/v1/auth/email-otp/start").contentType("application/json")
+                        .content("{\"email\":\"invalid-email\"}"))
+                .andExpect(status().isBadRequest());
+        mvc.perform(post("/v1/auth/email-otp/verify").contentType("application/json")
+                        .content("{\"email\":\"member@example.test\",\"challengeId\":\"" + id + "\",\"code\":\"12345\"}"))
+                .andExpect(status().isBadRequest());
+        verifyNoInteractions(service);
+
+        mvc.perform(post("/v1/auth/email-otp/start").contentType("application/json")
+                        .content("{\"email\":\"member@example.test\"}").with(request -> {
+                            request.setRemoteAddr("198.51.100.12");
+                            return request;
+                        }))
+                .andExpect(status().isAccepted())
+                .andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(jsonPath("$.challengeId").value(id.toString()))
+                .andExpect(jsonPath("$.expiresInSeconds").value(300))
+                .andExpect(jsonPath("$.code").doesNotExist());
+        mvc.perform(post("/v1/auth/email-otp/verify").contentType("application/json")
+                        .content("{\"email\":\"member@example.test\",\"challengeId\":\"" + id + "\",\"code\":\"012345\"}"))
+                .andExpect(status().isOk())
+                .andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(jsonPath("$.firebaseCustomToken").value("test-custom-token"));
+    }
+
+    @Test
+    void deletionOtpRoutesRequireAValidMemberAndDoNotNeedARecipientAddress() throws Exception {
+        var deletion = context.getBean(AccountDeletionService.class);
+        String start = "/v1/account/deletion/otp/start";
+        String verify = "/v1/account/deletion/otp/verify";
+        UUID id = UUID.randomUUID();
+        String code = "{\"challengeId\":\"" + id + "\",\"code\":\"012345\"}";
+        mvc.perform(post(start)).andExpect(status().isUnauthorized());
+        mvc.perform(post(verify).contentType("application/json").content(code))
+                .andExpect(status().isUnauthorized());
+        user.setRole("ROLE_ADMIN");
+        String staff = "Bearer " + jwt.generateAccessToken(user);
+        mvc.perform(post(start).header("Authorization", staff)).andExpect(status().isForbidden());
+        mvc.perform(post(verify).header("Authorization", staff).contentType("application/json").content(code))
+                .andExpect(status().isForbidden());
+        verifyNoInteractions(deletion);
+
+        user.setRole("ROLE_USER");
+        String member = "Bearer " + jwt.generateAccessToken(user);
+        when(deletion.startEmailConfirmation(eq(user.getId()), anyString()))
+                .thenReturn(new EmailOtpService.Challenge(id, 300, 60));
+        mvc.perform(post(start).header("Authorization", member))
+                .andExpect(status().isAccepted()).andExpect(jsonPath("$.challengeId").value(id.toString()));
+        mvc.perform(post(verify).header("Authorization", member).contentType("application/json").content("{}"))
+                .andExpect(status().isBadRequest());
+        mvc.perform(post(verify).header("Authorization", member).contentType("application/json").content(code))
+                .andExpect(status().isAccepted());
+        verify(deletion).verifyEmailAndDelete(user.getId(), id, "012345");
+    }
 
     @Test
     void onlyTheAuthenticatedMemberCanRequestDeletionAndOldAccessStopsWorking() throws Exception {
@@ -325,6 +437,36 @@ class AdminSecurityTests {
                         .contentType("application/json").content(APP_VERSION_REQUEST))
                 .andExpect(status().isForbidden()).andExpect(jsonPath("$.code").value("PASSWORD_CHANGE_REQUIRED"));
         verify(context.getBean(AppVersionPolicyRepository.class), never()).save(any());
+    }
+
+    @Test
+    void onlySuperadminCanReadAndUpdateProfileVisibility() throws Exception {
+        String path = "/v1/admin/permissions/profile-visibility";
+        String body = "{\"expectedVersion\":0,\"visibility\":{\"age\":false}}";
+        var service = context.getBean(ProfileVisibilityService.class);
+
+        mvc.perform(get(path)).andExpect(status().isUnauthorized());
+        mvc.perform(patch(path).header("Authorization", "Bearer " + jwt.generateAccessToken(user))
+                .contentType("application/json").content(body)).andExpect(status().isUnauthorized());
+
+        user.setRole("ROLE_ADMIN");
+        mvc.perform(get(path).header("Authorization", staffAuthorization())).andExpect(status().isForbidden());
+        mvc.perform(patch(path).header("Authorization", staffAuthorization()).contentType("application/json")
+                .content(body)).andExpect(status().isForbidden());
+        verifyNoInteractions(service);
+
+        user.setRole("ROLE_SUPERADMIN");
+        when(service.getSettings(user.getId())).thenReturn(new ProfileVisibilityService.Settings(0, Map.of("age", true)));
+        when(service.updateSettings(eq(user.getId()), any()))
+                .thenReturn(new ProfileVisibilityService.Settings(1, Map.of("age", false)));
+        mvc.perform(get(path).header("Authorization", staffAuthorization())).andExpect(status().isOk())
+                .andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(jsonPath("$.visibility.age").value(true));
+        mvc.perform(patch(path).header("Authorization", staffAuthorization()).contentType("application/json").content(body))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.version").value(1))
+                .andExpect(jsonPath("$.visibility.age").value(false));
+        verify(service).updateSettings(eq(user.getId()), argThat(request ->
+                request.expectedVersion().longValue() == 0 && !request.visibility().get("age").booleanValue()));
     }
 
     @Test

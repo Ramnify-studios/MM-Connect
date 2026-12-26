@@ -4,8 +4,11 @@ import com.MM_CONNECT.api.auth.User;
 import com.MM_CONNECT.api.auth.UserRepository;
 import com.MM_CONNECT.api.media.PhotoUploadService;
 import com.MM_CONNECT.api.media.ProfilePhoto.ModerationDecision;
+import com.MM_CONNECT.api.media.ProfilePhotoGallery;
 import com.MM_CONNECT.api.media.ProfilePhotoRepository;
 import com.MM_CONNECT.api.profile.ProfileWriter;
+import com.MM_CONNECT.api.push.PushEvent;
+import com.MM_CONNECT.api.push.PushNotificationQueue;
 import com.MM_CONNECT.api.verification.*;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
@@ -27,10 +30,13 @@ public class AdminVerificationService {
     private final AuditEventRepository audit;
     private final ProfilePhotoRepository photos;
     private final PhotoUploadService storage;
+    private final ProfilePhotoGallery gallery;
+    private final PushNotificationQueue pushNotifications;
 
     public AdminVerificationService(StaffAccessService access, UserRepository users,
             ProfileReviewRepository reviews, ReviewPayloadCodec codec, ProfileWriter writer,
-            AuditEventRepository audit, ProfilePhotoRepository photos, PhotoUploadService storage) {
+            AuditEventRepository audit, ProfilePhotoRepository photos, PhotoUploadService storage,
+            ProfilePhotoGallery gallery, PushNotificationQueue pushNotifications) {
         this.access = access;
         this.users = users;
         this.reviews = reviews;
@@ -39,6 +45,8 @@ public class AdminVerificationService {
         this.audit = audit;
         this.photos = photos;
         this.storage = storage;
+        this.gallery = gallery;
+        this.pushNotifications = pushNotifications;
     }
 
     @Transactional(readOnly = true)
@@ -83,6 +91,7 @@ public class AdminVerificationService {
             throw error;
         }
         photo.decideModeration(decision);
+        gallery.reconcilePrimaryAfterModeration(userId);
         audit.save(new AuditEvent(actorId, userId, reviewId, photoId, "PHOTO_" + decision.name()));
         return new VerificationDtos.PhotoDecisionResult(photoId, photo.getModerationStatus());
     }
@@ -121,6 +130,8 @@ public class AdminVerificationService {
         review.decide(decision, actorId, decision == ReviewStatus.CHANGES_REQUIRED ? feedback.trim() : null);
         reviews.saveAndFlush(review);
         audit.save(new AuditEvent(actorId, userId, reviewId, "PROFILE_" + decision.name()));
+        var event = decision == ReviewStatus.APPROVED ? PushEvent.PROFILE_APPROVED : PushEvent.PROFILE_CHANGES_REQUIRED;
+        pushNotifications.enqueue(userId, event, reviewId);
         return item(review);
     }
 
